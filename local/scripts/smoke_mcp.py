@@ -31,6 +31,27 @@ async def main() -> int:
                 print("get_namespace ->", text(res)[:300]); ok &= not res.isError
                 res = await s.call_tool("list_grants", {"namespace_id": nid})
                 print("list_grants ->", text(res)[:300]); ok &= not res.isError
+            # Presigned S3 URLs (http://localhost:4566 locally): get_proposal must read the Turtle.
+            for item in items:
+                if item.get("status") != "ACTIVE":
+                    continue
+                nid = item["namespaceId"]
+                res = await s.call_tool("list_proposals", {"namespace_id": nid})
+                props = json.loads(text(res) or "{}").get("proposals", []) if not res.isError else []
+                pid = next((p.get("proposal_id") or p.get("proposalId") for p in props
+                            if p.get("source_type", "STRUCTURED") == "STRUCTURED"), None)
+                if not pid:
+                    continue
+                res = await s.call_tool("get_proposal", {"namespace_id": nid, "proposal_id": pid})
+                prop = json.loads(text(res) or "{}") if not res.isError else {}
+                turtle = prop.get("ontology_turtle") or ""
+                good = "@prefix" in turtle or "owl:Class" in turtle
+                print(("OK  " if good else "FAIL"), f"get_proposal reads the Turtle ({len(turtle)} chars"
+                      f"{', ' + prop['ontologyTurtleError'] if prop.get('ontologyTurtleError') else ''})")
+                ok &= good
+                break
+            else:
+                print("SKIP get_proposal: no namespace with a proposal")
     print("RESULT", "OK" if ok else "FAIL")
     return 0 if ok else 1
 

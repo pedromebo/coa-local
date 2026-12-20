@@ -34,7 +34,7 @@ from coa_workflow_agents.tools.ontology import build_ontology_tools
 from coa_workflow_agents.tools.rules import build_rules_tools
 from coa_workflow_agents.tools.status import build_status_tools
 
-from . import serve_proxy
+from . import s3_local, serve_proxy
 from .cognito import CognitoTokenProvider
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
@@ -43,6 +43,8 @@ log = logging.getLogger("coa-mcp")
 PLAN = json.load(open(os.environ.get("COA_PLAN", "/runtime/plan.json"), encoding="utf-8"))
 API_URL = os.environ.get("COA_API_URL", "http://coa-api:8080/prod")
 REVIEW_DIR = os.environ.get("REVIEW_DIR", "/tmp/coa-reviews")
+
+s3_local.install()  # presigned URLs are http://localhost:4566 here (Floci): see s3_local.py
 
 FAMILIES: list[tuple[str, Callable[..., list[Any]]]] = [
     ("status", build_status_tools),

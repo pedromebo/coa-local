@@ -1,0 +1,11 @@
+{
+  "name": "coa-local",
+  "owner": { "name": "local" },
+  "plugins": [
+    {
+      "name": "coa-local",
+      "source": "./coa-local",
+      "description": "Run and drive the local Context Ontology Accelerator stack from Claude Code"
+    }
+  ]
+}

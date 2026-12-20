@@ -1,0 +1,45 @@
+# Cloud profile (docker-compose.cloud.yml): every chat call goes to Claude through Claude Code
+# in headless mode (claude-code backend, the seat's CLAUDE_CODE_OAUTH_TOKEN in priv/.env);
+# embeddings go to bge-m3 on the CPU (the embeddings service). No local chat model, no GPU.
+#
+# Model per use: what COA asks for, except the high-volume profiles, which use Haiku so a bulk
+# load spends less of the seat's usage limit. Targets after claude-code are the API (if
+# ANTHROPIC_API_KEY is set and claude-code is not), so the route never silently falls back
+# to a local model.
+
+routes:
+  - name: embeddings
+    model: 'embed'
+    targets:
+      - target: ollama/bge-m3
+
+  # table enrichment and document graph extraction: thousands of calls
+  - name: bulk-extraction
+    profile: bulk
+    targets:
+      - claude-code/haiku
+      - anthropic/claude-haiku-5-5
+
+  # reading PDF pages as images in document preprocessing
+  - name: vision
+    profile: vision
+    targets:
+      - claude-code/haiku
+      - anthropic/claude-haiku-5-5
+
+  - name: claude-opus
+    model: 'claude-opus|nova-premier'
+    targets:
+      - claude-code/opus
+      - anthropic/claude-opus-5-5
+
+  - name: claude-haiku
+    model: 'claude-haiku|nova-lite|nova-micro'
+    targets:
+      - claude-code/haiku
+      - anthropic/claude-haiku-5-5
+
+  - name: catch-all
+    targets:
+      - claude-code/sonnet
+      - anthropic/claude-sonnet-5-5

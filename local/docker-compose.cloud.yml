@@ -1,0 +1,31 @@
+# Cloud profile: only Docker and a Claude seat. Use it on top of docker-compose.yml
+# (coa.sh and coa.ps1 add it when COA_PROFILE=cloud is in priv/.env or the environment).
+#
+#   - bedrock-gateway sends every chat call to Claude Code in headless mode (`claude -p`),
+#     signed in with CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`, once, on the host)
+#   - embeddings: bge-m3 on the CPU, inside its own image
+#   - ollama and ollama-init (GPU, local models) are not started; nor is the host LLM server
+services:
+  ollama:
+    profiles: [local-models]
+  ollama-init:
+    profiles: [local-models]
+
+  embeddings:
+    build: ./embeddings
+    restart: unless-stopped
+
+  bedrock-gateway:
+    build:
+      context: ./bedrock-gateway
+      args:
+        WITH_CLAUDE_CODE: "1"
+    environment:
+      OLLAMA_URL: http://embeddings:11434
+      LLM_BASE_URL: ""        # no host model, even if priv/.env names one
+      CLAUDE_CODE_MAX_PARALLEL: "4"
+      CLAUDE_CODE_TIMEOUT: "600"
+    volumes: !override
+      - ./bedrock-gateway/routes-cloud.yaml:/app/routes.yaml:ro
+    depends_on: !override
+      - embeddings

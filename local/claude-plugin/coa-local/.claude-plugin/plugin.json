@@ -1,0 +1,5 @@
+{
+  "name": "coa-local",
+  "version": "0.2.0",
+  "description": "Local Context Ontology Accelerator: operate the Docker stack, and drive COA workflows (MCP server coa-local) with Claude Code in place of the Bedrock workflow agents"
+}

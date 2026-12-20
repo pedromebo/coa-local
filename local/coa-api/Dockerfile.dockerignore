@@ -1,0 +1,10 @@
+**/node_modules
+**/.venv
+**/__pycache__
+**/tests
+**/test
+.git
+priv
+local/buildenv
+packages/web-app
+infra

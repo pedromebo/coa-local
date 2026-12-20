@@ -1,0 +1,513 @@
+# Context Ontology Accelerator: local stack.
+#
+#   local/scripts/init-priv.sh (or .ps1)  # once: creates priv/.env with generated passwords
+#   local/coa.sh up -d                    # or coa.ps1: adds --env-file priv/.env and the cloud profile
+#
+# Isolation rules (see local/ANALYSIS.md):
+#   - bind mounts only from inside this repository; state lives in named volumes
+#   - nothing mounts the Docker socket
+#   - published ports listen on 127.0.0.1 only
+#   - every AWS SDK points at Floci (or the Bedrock gateway) with fake credentials
+#   - secrets come from priv/.env (git-ignored)
+
+name: coa-local
+
+x-aws-env: &aws-env
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  AWS_DEFAULT_REGION: us-east-1
+  AWS_REGION: us-east-1
+  AWS_ENDPOINT_URL: http://floci:4566
+  AWS_ENDPOINT_URL_BEDROCK_RUNTIME: http://bedrock-gateway:8080
+  AWS_EC2_METADATA_DISABLED: "true"
+
+services:
+  # ---- AWS API emulator --------------------------------------------------------
+  floci:
+    image: floci/floci:latest
+    environment:
+      # URLs Floci publishes (OIDC discovery, hosted UI) must open in the host browser;
+      # containers still reach it as http://floci:4566 through AWS_ENDPOINT_URL.
+      FLOCI_HOSTNAME: localhost
+      FLOCI_DEFAULT_REGION: us-east-1
+      FLOCI_STORAGE_MODE: persistent
+      FLOCI_STORAGE_PERSISTENT_PATH: /data
+      # The web console runs as a sibling container, which needs the Docker socket.
+      FLOCI_SERVICES_UI_ENABLED: "false"
+    volumes:
+      - floci-data:/data
+    ports:
+      - "127.0.0.1:4566:4566"
+    restart: unless-stopped
+
+  # Replays `cdk deploy` against Floci from the synthesised templates (local/buildenv/cdk.out):
+  # Cognito pool + users, tables, queues, buckets, SSM, seed roles. Idempotent; exits when done.
+  bootstrap:
+    build: ./bootstrap
+    environment:
+      <<: *aws-env
+      COA_ADMIN_EMAIL: ${COA_ADMIN_EMAIL:-}
+      COA_ADMIN_PASSWORD: ${COA_ADMIN_PASSWORD:-}
+      # Cognito callbacks and CORS follow the web's host port (WEB_PORT in priv/.env)
+      WEB_ORIGIN: http://localhost:${WEB_PORT:-8080}
+    volumes:
+      - ./buildenv/cdk.out:/cdk.out:ro
+      - ../VERSION:/repo-version:ro
+      - coa-runtime:/runtime
+    depends_on:
+      floci:
+        condition: service_healthy
+    restart: "no"
+
+  # Amazon DataZone (SMUS) catalogue: projects per namespace, memberships, assets.
+  datazone-emu:
+    build: ./datazone-emu
+    volumes:
+      - datazone-data:/data
+    restart: unless-stopped
+
+  # API Gateway + the COA Lambdas (control plane in phase 1), configured from the templates.
+  coa-api:
+    build:
+      context: ..
+      dockerfile: local/coa-api/Dockerfile
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_DATAZONE: http://datazone-emu:8080
+      # Step Functions and Lambda-to-Lambda calls run inside coa-api itself (router/sfn.py).
+      AWS_ENDPOINT_URL_SFN: http://coa-api:8080
+      AWS_ENDPOINT_URL_LAMBDA: http://coa-api:8080
+      # S3 through the host's address, so presigned URLs open in the browser (router/loopback.py).
+      AWS_ENDPOINT_URL_S3: http://localhost:4566
+      # Extra trusted CA (sample-db's TLS certificate); system roots still apply.
+      SSL_CERT_DIR: /certs/trust
+      # requests uses certifi, not SSL_CERT_DIR: coa-api writes system roots + local CA here
+      REQUESTS_CA_BUNDLE: /tmp/coa-ca-bundle.pem
+      # local vkg-reload Lambda -> VKG manager (local_lambdas/vkg_reload.py)
+      VKG_MANAGER_URL: http://vkg:8080
+      # AgentCore runtimes served locally (router/agentcore.py): runtime name -> container
+      AGENTCORE_TARGETS: coa_dev_context_manager=http://serve:8080,coa_dev_mcp_server=http://mcp-server:8000
+      # Neptune openCypher runs on Neo4j (router/opencypher.py)
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?run local/scripts/init-priv.sh}
+      ECS_TASK_TARGETS: coa-dev-sources-doc-preprocessing=http://doc-preprocessing:8080,coa-dev-sources-doc-kg-build=http://doc-kg-build:8080
+    volumes:
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      certs:
+        condition: service_completed_successfully
+      datazone-emu:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Ontology engine (an ECS service in AWS, reached through Cloud Map): induction, review,
+  # versions, deploys. Environment from its task definition (launcher/launch.py).
+  ontology-engine:
+    build:
+      context: ..
+      dockerfile: packages/ontology-engine/Dockerfile
+    command: ["python", "/launcher/launch.py", "coa-dev-ontology-engine", "--",
+              "uvicorn", "coa_ontology.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_DATAZONE: http://datazone-emu:8080
+      AWS_ENDPOINT_URL_LAMBDA: http://coa-api:8080
+      AWS_ENDPOINT_URL_SFN: http://coa-api:8080
+      # PutEvents feeds coa-api's local bus (router/events.py); other calls go on to Floci
+      AWS_ENDPOINT_URL_EVENTBRIDGE: http://coa-api:8080
+      # Bedrock through the gateway's default (quality) profile: Claude if a key is set, else Ollama
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: http://bedrock-gateway:8080
+      # coa_common.s3 addresses buckets virtual-hosted: <bucket>.localhost:4566 -> Floci
+      # through the launcher's loopback; presigned URLs then open in the browser too
+      AWS_ENDPOINT_URL_S3: http://localhost:4566
+      COA_S3_LOOPBACK: "1"
+    volumes:
+      - ./launcher:/launcher:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    networks:
+      default:
+        aliases: [ontology-engine.coa-dev-services.local]
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/health',timeout=3)"]
+      interval: 15s
+      start_period: 60s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      tls-proxy:
+        condition: service_started
+      datazone-emu:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # VKG (SPARQL -> SQL translation, Ontop): one ECS service per namespace in AWS. Here one
+  # container runs an instance per namespace with a published ontology (vkg-manager/manager.py),
+  # (re)started by the local vkg-reload Lambda on ontology.deployed.
+  vkg:
+    build: ../packages/vkg
+    entrypoint: ["python3", "/launcher/launch.py", "coa-dev-vkg-service", "--", "python3", "/manager/manager.py"]
+    environment:
+      <<: *aws-env
+      # per instance; the task definition's heap is sized for a 2 GB task of its own
+      ONTOP_JAVA_ARGS: -Xmx768m -Xms128m -Dserver.address=127.0.0.1
+    volumes:
+      - ./launcher:/launcher:ro
+      - ./vkg-manager:/manager:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    networks:
+      default:
+        aliases: [vkg.coa-dev-services.local]
+    ports:
+      - "127.0.0.1:8085:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
+      interval: 15s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # Serve (context-manager): an AgentCore runtime in AWS. Questions in natural language ->
+  # metrics / NL->SQL or SPARQL (VKG) / documents. Reached through coa-api's AgentCore front.
+  serve:
+    build:
+      context: ..
+      dockerfile: local/serve/Dockerfile   # COA's Dockerfile for amd64 (serve/sync-dockerfile.sh)
+    command: ["python", "/launcher/launch.py", "coa_dev_context_manager", "--", "python", "-m", "coa_serve.main"]
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_LAMBDA: http://coa-api:8080
+      AWS_ENDPOINT_URL_S3: http://localhost:4566
+      COA_S3_LOOPBACK: "1"
+      # vkg-<namespace>.coa-dev-services.local -> the vkg container (launcher/pyhooks)
+      COA_HOST_ALIASES: '^vkg-[^.]+\.coa-dev-services\.local$$=vkg'
+      # The router's 5 s budget fits Haiku on Bedrock (~1 s); a local model that shares
+      # the GPU with the request's other calls needs more (launcher/pyhooks)
+      COA_KWDEFAULTS: "coa_serve.router.classifier:BedrockIntentClassifier.__init__:timeout_s=20"
+      # AgentCore Memory is not emulated: sessions keep no conversation memory
+      MEMORY_ID: ""
+    volumes:
+      - ./launcher:/launcher:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/ping',timeout=3)"]
+      interval: 15s
+      start_period: 60s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      tls-proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # COA MCP server (packages/mcp-server): the second AgentCore runtime, MCP protocol on
+  # port 8000, same image as serve (SCL_MCP_MODE=true from the plan). It verifies the JWT
+  # itself and calls Serve through the AgentCore hostname (tls-proxy -> coa-api).
+  # Claude Code reaches it signed in through coa-mcp's /serve/mcp route.
+  mcp-server:
+    build:
+      context: ..
+      dockerfile: local/serve/Dockerfile
+    command: ["python", "/launcher/launch.py", "coa_dev_mcp_server", "--", "python", "-m", "coa_mcp"]
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_LAMBDA: http://coa-api:8080
+      COA_S3_LOOPBACK: "1"     # JWT_ISSUER_URL is http://localhost:4566/<pool> (Floci)
+    volumes:
+      - ./launcher:/launcher:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;socket.create_connection(('127.0.0.1',8000),2)"]
+      interval: 15s
+      start_period: 60s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      tls-proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # Document pipeline Fargate tasks (preprocessing, kg-build): each image, built from its
+  # original Dockerfile, runs as a worker whose ecs-agent starts the tasks coa-api's ECS
+  # runner sends (router/ecs.py, ECS_TASK_TARGETS). No published port, no Docker socket.
+  doc-preprocessing:
+    build:
+      context: ..
+      dockerfile: packages/sources/documents/preprocessing/Dockerfile
+    command: ["python", "/launcher/launch.py", "coa-dev-sources-doc-preprocessing", "--", "python", "/ecs-agent/agent.py"]
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_S3: http://localhost:4566
+      COA_S3_LOOPBACK: "1"
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: http://bedrock-gateway:8080/p/vision   # PDF pages read by vision
+    volumes:
+      - ./launcher:/launcher:ro
+      - ./ecs-agent:/ecs-agent:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3)"]
+      interval: 15s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  doc-kg-build:
+    build:
+      context: ..
+      dockerfile: packages/sources/documents/kg-build/Dockerfile
+    command: ["python", "/launcher/launch.py", "coa-dev-sources-doc-kg-build", "--", "python", "/ecs-agent/agent.py"]
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL_S3: http://localhost:4566
+      COA_S3_LOOPBACK: "1"
+      # entity/relation extraction is high volume: the gateway's bulk profile (local model)
+      AWS_ENDPOINT_URL_BEDROCK_RUNTIME: http://bedrock-gateway:8080/p/bulk
+      # AWS runs 4 x 16 extraction threads against Bedrock; one GPU serves far fewer
+      EXTRACTION_NUM_WORKERS: "1"
+      EXTRACTION_NUM_THREADS_PER_WORKER: "4"
+      BUILD_NUM_WORKERS: "2"
+      # Bedrock batch inference (CreateModelInvocationJob, results hours later via S3) is not
+      # emulated: extraction runs real-time, COA's own fallback
+      USE_BATCH_INFERENCE: "false"
+      ECS_AGENT_PINNED_ENV: "USE_BATCH_INFERENCE"
+      # graphrag-toolkit looks entities up by id without a label: fine on Neptune (id(n)),
+      # a full scan of the database on Neo4j. The patch adds the label (launcher/pyhooks).
+      COA_SOURCE_PATCHES: "neo4j-entity-labels"
+    volumes:
+      - ./launcher:/launcher:ro
+      - ./ecs-agent:/ecs-agent:ro
+      - coa-runtime:/runtime:ro
+      - coa-certs:/certs:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health',timeout=3)"]
+      interval: 15s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      tls-proxy:
+        condition: service_started
+    restart: unless-stopped
+
+  # MCP server for Claude Code (plugin coa-local): the workflow-agents tools, no inner LLM.
+  # Acts as COA_ADMIN_EMAIL through the API; listens on 127.0.0.1 only.
+  coa-mcp:
+    build:
+      context: ..
+      dockerfile: local/coa-api/Dockerfile
+    command: ["python", "-m", "mcp_bridge.server"]
+    environment:
+      <<: *aws-env
+      COA_API_URL: http://coa-api:8080/prod
+      COA_MCP_USER: ${COA_ADMIN_EMAIL:-}
+      COA_MCP_PASSWORD: ${COA_ADMIN_PASSWORD:-}
+    volumes:
+      - coa-runtime:/runtime:ro
+    ports:
+      - "127.0.0.1:8095:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;socket.create_connection(('127.0.0.1',8080),2)"]
+      interval: 10s
+    depends_on:
+      coa-api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Web app (Vite build of packages/web-app) behind nginx; login goes to Floci's Cognito.
+  web:
+    build:
+      context: ..
+      dockerfile: local/buildenv/codegen.Dockerfile
+      target: web
+    volumes:
+      - coa-runtime:/runtime:ro
+    ports:
+      # WEB_PORT (priv/.env) moves it, e.g. to free 8080 for a local LLM server
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
+    depends_on:
+      floci:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ---- LLM -----------------------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+      OLLAMA_NUM_PARALLEL: "4"
+      OLLAMA_MAX_LOADED_MODELS: "3"
+      # 8-bit KV cache (needs flash attention): halves the cache, so the 64k context the
+      # gateway asks for (Serve's agentic synthesis sends ~45k tokens) fits in 32 GB.
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: q8_0
+    volumes:
+      - ollama-models:/root/.ollama
+    ports:
+      - "127.0.0.1:11434:11434"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # Pulls the models routes.yaml names, then exits. Safe to re-run.
+  ollama-init:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        for m in $${OLLAMA_MODELS:-bge-m3 qwen3:30b-a3b-instruct-2507-q4_K_M qwen2.5vl:7b}; do
+          echo "pulling $$m"; ollama pull "$$m"
+        done
+    depends_on:
+      - ollama
+    restart: "no"
+
+  bedrock-gateway:
+    build: ./bedrock-gateway
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      GATEWAY_ROUTES: /app/routes.yaml
+      # local OpenAI-compatible model: Serve's tier 3 sends ~45k-token prompts plus reasoning
+      LLM_TIMEOUT: "600"
+    env_file:
+      - path: ../priv/.env
+        required: false
+    volumes:
+      - ./bedrock-gateway/routes.yaml:/app/routes.yaml:ro
+    ports:
+      - "127.0.0.1:8090:8080"
+    # LLM_BASE_URL in priv/.env turns on the local OpenAI-compatible model (a
+    # server on the host); a 127.0.0.1/localhost URL is rewritten to host.docker.internal in here.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  # ---- Stores ----------------------------------------------------------------------
+  # Neptune (RDF/SPARQL: ontologies, metrics; one named graph per namespace)
+  fuseki:
+    image: secoresearch/fuseki:latest
+    environment:
+      ADMIN_PASSWORD: ${FUSEKI_ADMIN_PASSWORD:?run local/scripts/init-priv.sh}
+      QUERY_TIMEOUT: "120000"
+      # update + Graph Store write are enabled in fuseki/assembler.ttl (TDB2, see there)
+    volumes:
+      - fuseki-data:/fuseki-base/databases
+      - ./fuseki/assembler.ttl:/fuseki-base/configuration/assembler.ttl:ro
+    ports:
+      - "127.0.0.1:3030:3030"
+    restart: unless-stopped
+
+  # Neptune (openCypher lexical graph built from documents)
+  neo4j:
+    image: neo4j:5-community
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?run local/scripts/init-priv.sh}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_max__size: 2G
+    volumes:
+      - neo4j-data:/data
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    restart: unless-stopped
+
+  # OpenSearch Serverless (vector indexes: concepts, metrics, document chunks)
+  opensearch:
+    image: opensearchproject/opensearch:2
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms2g -Xmx2g
+    ulimits:
+      memlock: {soft: -1, hard: -1}
+      nofile: {soft: 65536, hard: 65536}
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    ports:
+      - "127.0.0.1:9200:9200"
+    restart: unless-stopped
+
+  # Local CA + TLS certificate for sample-db (COA's Postgres connector requires verified TLS)
+  certs:
+    image: pgvector/pgvector:0.8.1-pg18-trixie
+    entrypoint: ["sh", "/gen.sh"]
+    volumes:
+      - ./certs/gen.sh:/gen.sh:ro
+      - coa-certs:/certs
+
+  # TLS fronts named like the managed endpoints COA's clients expect (tls-proxy/nginx.conf):
+  # https://aoss (OpenSearch Serverless) and https://neptune:8182 (Neptune -> Fuseki)
+  tls-proxy:
+    image: nginx:1.29-alpine
+    volumes:
+      - ./tls-proxy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - coa-certs:/certs:ro
+    networks:
+      default:
+        aliases: [aoss, neptune, bedrock-agentcore.us-east-1.amazonaws.com]
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+      opensearch:
+        condition: service_started
+      fuseki:
+        condition: service_started
+    restart: unless-stopped
+
+  # A structured data source to register in COA (Pagila, scripts/load-pagila.sh)
+  sample-db:
+    # Postgres 18 + pgvector: current Pagila (scripts/load-pagila.sh) uses uuidv7() and a vector column
+    image: pgvector/pgvector:0.8.1-pg18-trixie
+    environment:
+      POSTGRES_DB: sample
+      POSTGRES_USER: sample
+      POSTGRES_PASSWORD: ${SAMPLE_DB_PASSWORD:?run local/scripts/init-priv.sh}
+    command: ["postgres", "-c", "ssl=on", "-c", "ssl_cert_file=/certs/sample-db.crt", "-c", "ssl_key_file=/certs/sample-db.key"]
+    volumes:
+      - sample-db-pg18:/var/lib/postgresql
+      - coa-certs:/certs:ro
+    ports:
+      - "127.0.0.1:5433:5432"
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sample -d sample"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  coa-certs:
+  coa-runtime:
+  datazone-data:
+  floci-data:
+  ollama-models:
+  fuseki-data:
+  neo4j-data:
+  opensearch-data:
+  sample-db-pg18:

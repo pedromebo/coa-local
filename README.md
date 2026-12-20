@@ -1,5 +1,13 @@
 # ✦ Context Ontology Accelerator
 
+> **About this fork.** This is an unofficial fork of
+> [aws/context-ontology-accelerator](https://github.com/aws/context-ontology-accelerator) that adds a way to
+> run the whole platform on your own machine, with no AWS account: AWS services are replaced by emulators and
+> containers, and model calls go to Claude (an API key, or a Claude seat through headless Claude Code) or to
+> local models. Everything it adds lives in [`local/`](local/README.md); COA's own code is unchanged (outside
+> `local/`, only this note and `.gitignore` differ). Start with [local/README.md](local/README.md). The rest of this page is the upstream README.
+> Not affiliated with or endorsed by AWS. Licensed under Apache-2.0, like the original.
+
 An open-source semantic context layer for AWS that combines knowledge graphs, formal ontologies, and rule-based systems with modern AI — enabling agents to retrieve context, validate it against business logic, and determine correct actions.
 
 ## Architecture

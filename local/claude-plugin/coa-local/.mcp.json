@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "coa-local": {
+      "type": "http",
+      "url": "http://localhost:8095/mcp"
+    },
+    "coa-serve": {
+      "type": "http",
+      "url": "http://localhost:8095/serve/mcp"
+    }
+  }
+}

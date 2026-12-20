@@ -260,3 +260,15 @@ infra/contexts/local/
 
 # Review files the workflow-agents server writes to its working directory, wherever it is started from
 coa-reviews/
+
+# Local fork: private data (API keys, tokens, credentials). Never commit.
+priv/
+local/buildenv/cdk.out/
+
+# Local fork: downloaded test datasets (Pagila, EnterpriseRAG-Bench subset)
+local/data/
+# Third-party tools cloned for docs (Archify)
+local/tools/
+# Local fork: separate projects and local snapshots, not part of this repo
+qwen4-engine/
+local-v1/

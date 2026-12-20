@@ -1,0 +1,87 @@
+# Bedrock model id -> local backend. First matching route wins (profile AND model regex).
+# Targets are tried in order; "anthropic/..." is skipped when ANTHROPIC_API_KEY is not set
+# (priv/.env), so every route ends in an Ollama target and the stack works without a key.
+# "openai/..." is the local OpenAI-compatible server (e.g. Qwen4-35B-A3B): used when
+# LLM_BASE_URL is set and its GET /models answered at gateway startup, else skipped.
+# LLM_MODEL overrides the model name written here. Text only: vision stays on Ollama.
+# Option `think` -> enable_thinking: on for Serve/induction/rules, off for bulk extraction.
+# A 35B-A3B model takes about 27 GB of a 32 GB GPU at 64k context: qwen3 (Ollama) is only the
+# fallback when it is down; bge-m3 runs on the CPU; qwen2.5vl gets what VRAM is left.
+#
+# Profiles (the path prefix a service uses, /p/<profile>):
+#   default  quality-critical, low-volume calls: Serve (NL->SQL/SPARQL, synthesis),
+#            ontology induction, rule drafting, Ontology Studio -> Claude first
+#   bulk     high-volume extraction: table enrichment, GraphRAG KG build -> Ollama only
+#   vision   PDF page reading in document preprocessing -> Ollama vision model
+#
+# Ollama options: any Ollama "options" key (num_ctx, temperature...) plus `think`
+# (reasoning on/off, for thinking-capable models) and `keep_alive`.
+#
+# Chat model: the qwen3 *instruct* build. The plain `qwen3:30b-a3b` tag is now the
+# always-thinking build: it ignores think=false and writes its reasoning into the
+# answer text, which breaks every caller that parses JSON.
+#
+# Every qwen3 route asks for the same num_ctx, so Ollama keeps one instance of the model
+# (a different num_ctx would load a second one). 64k, not 32k: Serve's agentic tier-3
+# synthesis sends ~45k tokens (Claude has 200k). Fits in 32 GB with the q8_0 KV cache.
+
+routes:
+  # Embeddings: Claude has no embedding model. bge-m3 is 1024-dim, like the
+  # deployment's default Cohere Embed v4 setting, so index mappings stay the same.
+  # On the GPU (~1.2 GB) while the OpenAI-compatible server serves chat outside Ollama: it leaves ~2.6 GB
+  # free. With qwen3 as the chat model put `options: {num_gpu: 0}` back: qwen3 with its 64k
+  # context fills the GPU, and loading bge-m3 there evicted it (and the next chat call
+  # evicted bge-m3).
+  - name: embeddings
+    model: 'embed'
+    targets:
+      - target: ollama/bge-m3
+
+  - name: bulk-extraction
+    profile: bulk
+    targets:
+      - target: openai/qwen4-35b-a3b
+        options: {think: false}   # thousands of calls in series: no reasoning, 3-5x faster
+      - target: ollama/qwen3:30b-a3b-instruct-2507-q4_K_M
+        options: {num_ctx: 65536}
+
+  - name: vision
+    profile: vision
+    targets:
+      - target: ollama/qwen2.5vl:7b
+        options: {num_ctx: 16384}
+
+  - name: claude-opus
+    model: 'claude-opus|nova-premier'
+    targets:
+      - anthropic/claude-opus-5-5
+      - target: openai/qwen4-35b-a3b
+        options: {think: true}
+      - target: ollama/qwen3:30b-a3b-instruct-2507-q4_K_M
+        options: {num_ctx: 65536}
+
+  - name: claude-sonnet
+    model: 'claude-sonnet|claude-3|nova-pro'
+    targets:
+      - anthropic/claude-sonnet-5-5
+      - target: openai/qwen4-35b-a3b
+        options: {think: true}
+      - target: ollama/qwen3:30b-a3b-instruct-2507-q4_K_M
+        options: {num_ctx: 65536}
+
+  - name: claude-haiku
+    model: 'claude-haiku|nova-lite|nova-micro'
+    targets:
+      - anthropic/claude-haiku-5-5
+      - target: openai/qwen4-35b-a3b
+        options: {think: true}
+      - target: ollama/qwen3:30b-a3b-instruct-2507-q4_K_M
+        options: {num_ctx: 65536}
+
+  - name: catch-all
+    targets:
+      - anthropic/claude-sonnet-5-5
+      - target: openai/qwen4-35b-a3b
+        options: {think: true}
+      - target: ollama/qwen3:30b-a3b-instruct-2507-q4_K_M
+        options: {num_ctx: 65536}

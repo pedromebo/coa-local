@@ -1,0 +1,8 @@
+# Files that run on Linux (in Docker builds and containers) keep LF endings, even when cloned on
+# Windows with core.autocrlf=true: a CRLF shebang ends in "bash\r", which does not exist (exit 127).
+*.sh text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+*.Dockerfile text eol=lf
+models/gradlew text eol=lf
+scripts/terraform/drift/stub/* text eol=lf

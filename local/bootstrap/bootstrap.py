@@ -164,8 +164,9 @@ def provision_cognito(t: Templates) -> dict[str, str]:
                 UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}],
                 MessageAction="SUPPRESS",
             )
-            idp.admin_set_user_password(UserPoolId=pool_id, Username=email, Password=password, Permanent=True)
             log(f"cognito: created user {email} (password in priv/.env)")
+        # priv/.env is the source of truth: also on an existing user (a new priv/.env over old volumes)
+        idp.admin_set_user_password(UserPoolId=pool_id, Username=email, Password=password, Permanent=True)
         idp.admin_add_user_to_group(UserPoolId=pool_id, Username=email, GroupName=group)
     else:
         log("cognito: COA_ADMIN_EMAIL/COA_ADMIN_PASSWORD not set; no user created")

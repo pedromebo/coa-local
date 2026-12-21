@@ -18,7 +18,7 @@ for entry in "pagila-schema.sql:071ee940a73c8f4fad2997185788065291607e2c55559e37
   name="${entry%%:*}"; want="${entry#*:}"; target="$data_dir/$name"
   if [ ! -f "$target" ]; then
     echo "Downloading $name ..."
-    curl -fsSL -o "$target" "https://raw.githubusercontent.com/devrimgunduz/pagila/$commit/$name"
+    curl -fsSL -o "$(hp "$target")" "https://raw.githubusercontent.com/devrimgunduz/pagila/$commit/$name"
   fi
   got="$(sha256 "$target")"
   if [ "$got" != "$want" ]; then rm -f "$target"; echo "$name has SHA-256 $got, expected $want; file removed" >&2; exit 1; fi

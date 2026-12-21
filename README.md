@@ -1,13 +1,62 @@
-# ✦ Context Ontology Accelerator
+# COA local
 
-> **About this fork.** This is an unofficial fork of
-> [aws/context-ontology-accelerator](https://github.com/aws/context-ontology-accelerator) that adds a way to
-> run the whole platform on your own machine, with no AWS account: AWS services are replaced by emulators and
-> containers, and model calls go to Claude (an API key, or a Claude seat through headless Claude Code) or to
-> local models. Everything it adds lives in [`local/`](local/README.md); COA's own code is unchanged (outside
-> `local/`, only this note, `.gitignore` and `.gitattributes` differ; the last keeps shell scripts with LF
-> endings when cloned on Windows). Start with [local/README.md](local/README.md). The rest of this page is the upstream README.
-> Not affiliated with or endorsed by AWS. Licensed under Apache-2.0, like the original.
+Run [aws/context-ontology-accelerator](https://github.com/aws/context-ontology-accelerator) (COA) on your own
+machine, with no AWS account. AWS services are replaced by emulators and containers, and COA's model calls go
+to Claude (a Claude seat through headless Claude Code, or an API key) or to local models. COA's own code is
+unchanged: everything this fork adds lives in [`local/`](local/README.md).
+
+This is an unofficial fork, not affiliated with or endorsed by AWS. Apache-2.0, like the original
+([LICENSE](LICENSE), [NOTICE](NOTICE)).
+
+## What works
+
+The whole Scan → Model → Serve workflow, from the web app, the API and Claude Code:
+
+- structured sources (JDBC scan, metadata enrichment, review) and documents (ingestion, knowledge graph);
+- ontology induction, review and deployment (Fuseki, virtual knowledge graph with Ontop), optionally
+  grounded on domain ontologies;
+- natural-language questions (Serve tiers 1–3), governed metrics and SHACL data quality rules;
+- COA's workflow and query tools as MCP servers, in a Claude Code plugin.
+
+Results (December 2026): the Pagila end-to-end tests pass 73/73.
+
+## Quick start (Docker and a Claude seat, no GPU)
+
+Needs Docker with Compose v2 (12 GB of memory for Docker), Git, and Claude Code on the host. On Windows use
+Git Bash, or the `.ps1` twin of each script in PowerShell.
+
+```bash
+git clone --branch local-v0.1.3 https://github.com/pedromebo/coa-local.git && cd coa-local
+./local/scripts/init-priv.sh       # priv/.env with generated passwords (git-ignored)
+docker build -f local/buildenv/codegen.Dockerfile --target out --output type=local,dest=smithy-generated .
+docker build -f local/buildenv/codegen.Dockerfile --target synth-out --output type=local,dest=local/buildenv/cdk.out .
+claude setup-token                 # then in priv/.env: COA_PROFILE=cloud and CLAUDE_CODE_OAUTH_TOKEN=<token>
+./local/coa.sh up -d --build --wait
+```
+
+The web app is at http://localhost:8080 (use `localhost`, not `127.0.0.1`); log in with `COA_ADMIN_EMAIL` and
+`COA_ADMIN_PASSWORD` from `priv/.env`. To drive COA from Claude Code:
+
+```
+/plugin marketplace add ./local/claude-plugin
+/plugin install coa-local@coa-local
+```
+
+[local/README.md](local/README.md) has the rest: the local profile with a GPU and local models, services and
+ports, which model answers each call, sample data, metrics
+and rules, and tests. [local/ANALYSIS.md](local/ANALYSIS.md) explains each AWS substitution.
+
+## Differences from upstream
+
+Outside `local/`, only three files differ from aws/context-ontology-accelerator: this README (this section and
+the ones above; the rest is upstream's, unchanged), `.gitignore`, and `.gitattributes` (keeps shell scripts and
+Dockerfiles with LF endings when cloned on Windows).
+
+---
+
+*Everything below is the upstream README, unchanged.*
+
+# ✦ Context Ontology Accelerator
 
 An open-source semantic context layer for AWS that combines knowledge graphs, formal ontologies, and rule-based systems with modern AI — enabling agents to retrieve context, validate it against business logic, and determine correct actions.
 
